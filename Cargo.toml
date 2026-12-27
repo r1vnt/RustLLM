@@ -1,0 +1,27 @@
+[package]
+name = "llm_hub"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform pure-Rust local LLM desktop hub and Pi CLI agent harness for Ollama"
+license = "MIT"
+readme = "README.md"
+keywords = ["ollama", "llm", "egui", "agent", "latex"]
+categories = ["gui", "command-line-utilities"]
+
+[dependencies]
+eframe = "0.38"
+tao = "0.38"
+wry = "0.58"
+reqwest = { version = "0.12", features = ["blocking", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sysinfo = "0.33"
+regex = "1.11"
+arboard = "3.7"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

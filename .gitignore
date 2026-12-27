@@ -1,0 +1,13 @@
+/target/
+*.exe.WebView2/
+.env
+.env.*
+llm_hub_config.json
+llm_hub_memory.json
+llm_hub_chats/
+llm_hub_exports/
+llm_hub_ledgers/
+eval_suite.json
+.llm_trash/
+.DS_Store
+Thumbs.db
