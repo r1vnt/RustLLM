@@ -92,6 +92,14 @@ fn default_keep_thinking() -> bool {
     true
 }
 
+fn default_num_gpu_layers() -> i32 {
+    -1
+}
+
+fn default_num_batch() -> u32 {
+    256
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ModelProfile {
     pub use_gpu: bool,
@@ -108,19 +116,24 @@ pub struct ModelProfile {
     pub last_load_secs: Option<f32>,
     #[serde(default = "default_keep_thinking")]
     pub keep_thinking_in_tool_loop: bool,
+    #[serde(default = "default_num_gpu_layers")]
+    pub num_gpu_layers: i32,
+    #[serde(default = "default_num_batch")]
+    pub num_batch: u32,
+    #[serde(default)]
+    pub low_vram: bool,
 }
 
 impl ModelProfile {
     pub fn default_for(model: &str) -> Self {
         let m = model.to_lowercase();
         let is_qwen35 = m.contains("qwen3.5");
-        let is_llama = m.contains("llama3.2");
         let is_gemma4 = m.contains("gemma4");
         let cores = logical_cpu_count();
         let default_threads = (cores / 2).max(2).min(cores);
         Self {
             use_gpu: true,
-            num_ctx: if is_llama { 4096 } else { 2048 },
+            num_ctx: 2048,
             num_thread: default_threads,
             temperature: if is_qwen35 { 0.6 } else { 0.7 },
             top_p: 0.9,
@@ -131,6 +144,9 @@ impl ModelProfile {
             system_prompt: "You are a concise, accurate assistant. Format all mathematics in LaTeX ($...$ for inline, $$...$$ for display).".into(),
             last_load_secs: None,
             keep_thinking_in_tool_loop: !is_gemma4,
+            num_gpu_layers: -1,
+            num_batch: 256,
+            low_vram: false,
         }
     }
 }

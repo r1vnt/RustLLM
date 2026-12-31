@@ -3,7 +3,7 @@ use crate::buddy;
 use crate::ollama;
 use crate::safety::{redact_secrets, validate_tool_call};
 use crate::storage;
-use crate::types::{ModelProfile, SystemStats, ThinkMode, ToolLoadout};
+use crate::types::{ModelProfile, SystemStats, ToolLoadout};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -146,46 +146,33 @@ fn run_pi_turn(
     auto_approve: bool,
     stats: &Arc<Mutex<SystemStats>>,
 ) {
-    let options = serde_json::json!({
-        "num_gpu": if prof.use_gpu { 99 } else { 0 },
-        "num_ctx": prof.num_ctx,
-        "num_thread": prof.num_thread,
-        "temperature": prof.temperature,
-        "top_p": prof.top_p,
-        "repeat_penalty": prof.repeat_penalty,
-        "presence_penalty": prof.presence_penalty,
-        "num_predict": prof.num_predict
-    });
-
-    let base = ollama::api_base();
+    ollama::unload_other_models_sync(client, Some(model), None, None);
+    let mut eff_prof = prof.clone();
     let mut last_call_sig: Option<String> = None;
 
     for step in 0..max_steps {
-        let mut body = serde_json::json!({
-            "model": model,
-            "messages": messages,
-            "tools": tools,
-            "options": options,
-            "stream": true,
-            "keep_alive": "5m"
-        });
-        match prof.think_mode {
-            ThinkMode::On => body["think"] = serde_json::json!(true),
-            ThinkMode::Off => body["think"] = serde_json::json!(false),
-            ThinkMode::Default => {}
-        }
-
-        let resp = match client.post(format!("{base}/api/chat")).json(&body).send() {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                eprintln!("\n[HTTP {}]: {}", r.status(), r.text().unwrap_or_default());
-                return;
-            }
+        let (resp, used_prof, fallback_note) = match ollama::post_chat_with_oom_fallback(
+            client,
+            model,
+            messages,
+            Some(tools),
+            None,
+            &eff_prof,
+            None,
+            true,
+            None,
+            None,
+        ) {
+            Ok(ok) => ok,
             Err(e) => {
                 eprintln!("\n[Ollama Error]: {e}");
                 return;
             }
         };
+        eff_prof = used_prof;
+        if let Some(note) = fallback_note {
+            eprintln!("\n[{note}]");
+        }
 
         let mut thinking = String::new();
         let mut content = String::new();
@@ -328,8 +315,6 @@ pub fn run_pi_cli(raw_args: &[String]) {
         .unwrap_or_else(|| ModelProfile::default_for(&model));
     if let Some(ctx) = cfg.num_ctx {
         prof.num_ctx = ctx;
-    } else if prof.num_ctx < 4096 {
-        prof.num_ctx = 4096;
     }
     if cfg.force_cpu {
         prof.use_gpu = false;

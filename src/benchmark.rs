@@ -1,7 +1,7 @@
 use crate::agent;
 use crate::ollama;
 use crate::storage;
-use crate::types::{EvalCase, EvalResult, ModelProfile, ThinkMode, WorkerEvent};
+use crate::types::{EvalCase, EvalResult, ModelProfile, WorkerEvent};
 use eframe::egui;
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -288,47 +288,19 @@ fn run_single_eval_call(
     case: &EvalCase,
     seed: Option<i64>,
 ) -> Result<RawEvalResponse, String> {
-    let mut options = serde_json::json!({
-        "num_gpu": if prof.use_gpu { 99 } else { 0 },
-        "num_ctx": prof.num_ctx,
-        "num_thread": prof.num_thread,
-        "temperature": prof.temperature,
-        "top_p": prof.top_p,
-        "repeat_penalty": prof.repeat_penalty,
-        "presence_penalty": prof.presence_penalty,
-        "num_predict": prof.num_predict
-    });
-    if let Some(s) = seed {
-        options["seed"] = serde_json::json!(s);
-    }
-
-    let mut body = serde_json::json!({
-        "model": model,
-        "messages": [
-            { "role": "user", "content": case.prompt }
-        ],
-        "stream": false,
-        "keep_alive": "5m",
-        "options": options
-    });
-    if let Some(schema) = &case.json_schema {
-        body["format"] = schema.clone();
-    }
-    match prof.think_mode {
-        ThinkMode::On => body["think"] = serde_json::json!(true),
-        ThinkMode::Off => body["think"] = serde_json::json!(false),
-        ThinkMode::Default => {}
-    }
-
-    let resp = client
-        .post(format!("{}/api/chat", ollama::api_base()))
-        .json(&body)
-        .send()
-        .map_err(|e| format!("Request error: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
-    }
+    let msgs = [serde_json::json!({ "role": "user", "content": case.prompt })];
+    let (resp, _, _) = ollama::post_chat_with_oom_fallback(
+        client,
+        model,
+        &msgs,
+        None,
+        case.json_schema.as_ref(),
+        prof,
+        seed,
+        false,
+        None,
+        None,
+    )?;
 
     let v: serde_json::Value = resp.json().map_err(|e| format!("JSON decode error: {e}"))?;
     Ok(RawEvalResponse {

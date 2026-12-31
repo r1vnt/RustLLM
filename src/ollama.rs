@@ -167,19 +167,68 @@ pub fn unload_model_sync(client: &reqwest::blocking::Client, model: &str) {
         .send();
 }
 
+pub fn list_loaded_models_sync() -> Vec<String> {
+    let client = build_http_client(Some(Duration::from_secs(2)));
+    let Ok(resp) = client.get(format!("{}/api/ps", api_base())).send() else {
+        return Vec::new();
+    };
+    let Ok(v) = resp.json::<serde_json::Value>() else {
+        return Vec::new();
+    };
+    v["models"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m["name"].as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Unloads any currently loaded Ollama models other than `keep_model` to free RAM/CUDA_Host buffers.
+pub fn unload_other_models_sync(
+    client: &reqwest::blocking::Client,
+    keep_model: Option<&str>,
+    tx: Option<&Sender<WorkerEvent>>,
+    egui_ctx: Option<&egui::Context>,
+) {
+    for loaded in list_loaded_models_sync() {
+        if keep_model == Some(loaded.as_str()) {
+            continue;
+        }
+        if let Some(t) = tx {
+            let _ = t.send(WorkerEvent::Unloading(loaded.clone()));
+        }
+        if let Some(c) = egui_ctx {
+            c.request_repaint();
+        }
+        unload_model_sync(client, &loaded);
+    }
+}
+
+pub fn unload_all_async(tx: Sender<WorkerEvent>, egui_ctx: egui::Context) {
+    thread::spawn(move || {
+        let client = build_http_client(Some(Duration::from_secs(10)));
+        unload_other_models_sync(&client, None, Some(&tx), Some(&egui_ctx));
+        let _ = tx.send(WorkerEvent::PreloadDone {
+            model: "All models unloaded".into(),
+            load_secs: 0.0,
+        });
+        egui_ctx.request_repaint();
+    });
+}
+
 pub fn preload_model_async(
     model: String,
     prof: ModelProfile,
-    prev: Option<String>,
+    auto_unload: bool,
     tx: Sender<WorkerEvent>,
     egui_ctx: egui::Context,
 ) {
     thread::spawn(move || {
         let client = build_http_client(None);
-        if let Some(old) = prev {
-            let _ = tx.send(WorkerEvent::Unloading(old.clone()));
-            egui_ctx.request_repaint();
-            unload_model_sync(&client, &old);
+        if auto_unload {
+            unload_other_models_sync(&client, Some(&model), Some(&tx), Some(&egui_ctx));
         }
         let _ = tx.send(WorkerEvent::Loading(model.clone()));
         egui_ctx.request_repaint();
@@ -188,18 +237,18 @@ pub fn preload_model_async(
             "model": model,
             "messages": [],
             "keep_alive": "5m",
-            "options": {
-                "num_gpu": if prof.use_gpu { 99 } else { 0 },
-                "num_ctx": prof.num_ctx,
-                "num_thread": prof.num_thread
-            }
+            "options": build_options_json(&prof)
         });
         match client.post(format!("{}/api/chat", api_base())).json(&body).send() {
-            Ok(_) => {
+            Ok(r) if r.status().is_success() => {
                 let _ = tx.send(WorkerEvent::PreloadDone {
                     model,
                     load_secs: t0.elapsed().as_secs_f32(),
                 });
+            }
+            Ok(r) => {
+                let txt = r.text().unwrap_or_default();
+                let _ = tx.send(WorkerEvent::Error(format!("Preload failed: {txt}")));
             }
             Err(e) => {
                 let _ = tx.send(WorkerEvent::Error(format!("Preload failed: {}", e)));
@@ -230,22 +279,38 @@ pub fn build_api_messages(system_prompt: &str, history: &[ChatMsg]) -> Vec<serde
     api_msgs
 }
 
-pub fn build_chat_body(
-    model: &str,
-    api_msgs: &[serde_json::Value],
-    prof: &ModelProfile,
-    seed: Option<i64>,
-) -> serde_json::Value {
+pub fn build_options_json(prof: &ModelProfile) -> serde_json::Value {
+    let num_gpu = if !prof.use_gpu {
+        0
+    } else if prof.num_gpu_layers < 0 {
+        99
+    } else {
+        prof.num_gpu_layers
+    };
     let mut options = serde_json::json!({
-        "num_gpu": if prof.use_gpu { 99 } else { 0 },
+        "num_gpu": num_gpu,
         "num_ctx": prof.num_ctx,
         "num_thread": prof.num_thread,
+        "num_batch": prof.num_batch.max(32),
         "temperature": prof.temperature,
         "top_p": prof.top_p,
         "repeat_penalty": prof.repeat_penalty,
         "presence_penalty": prof.presence_penalty,
         "num_predict": prof.num_predict
     });
+    if prof.low_vram {
+        options["low_vram"] = serde_json::json!(true);
+    }
+    options
+}
+
+pub fn build_chat_body(
+    model: &str,
+    api_msgs: &[serde_json::Value],
+    prof: &ModelProfile,
+    seed: Option<i64>,
+) -> serde_json::Value {
+    let mut options = build_options_json(prof);
     if let Some(s) = seed {
         options["seed"] = serde_json::json!(s);
     }
@@ -264,12 +329,126 @@ pub fn build_chat_body(
     body
 }
 
+pub fn is_oom_error(status: reqwest::StatusCode, err_text: &str) -> bool {
+    if !status.is_server_error() {
+        return false;
+    }
+    let l = err_text.to_ascii_lowercase();
+    l.contains("out-of-memory")
+        || l.contains("out of memory")
+        || l.contains("cuda_host")
+        || l.contains("alloc_buffer")
+        || l.contains("unable to allocate")
+        || l.contains("not enough memory")
+}
+
+/// Posts `/api/chat` and automatically recovers from startup OOM / `CUDA_Host` allocation failures
+/// by unloading resident models, trimming `num_batch`/`num_ctx` with `low_vram`, and finally falling back to CPU.
+#[allow(clippy::too_many_arguments)]
+pub fn post_chat_with_oom_fallback(
+    client: &reqwest::blocking::Client,
+    model: &str,
+    api_msgs: &[serde_json::Value],
+    tools: Option<&serde_json::Value>,
+    format_schema: Option<&serde_json::Value>,
+    prof: &ModelProfile,
+    seed: Option<i64>,
+    stream: bool,
+    tx: Option<&Sender<WorkerEvent>>,
+    egui_ctx: Option<&egui::Context>,
+) -> Result<(reqwest::blocking::Response, ModelProfile, Option<&'static str>), String> {
+    let build_for = |p: &ModelProfile| {
+        let mut body = build_chat_body(model, api_msgs, p, seed);
+        body["stream"] = serde_json::json!(stream);
+        if let Some(t) = tools {
+            body["tools"] = t.clone();
+        }
+        if let Some(fmt) = format_schema {
+            body["format"] = fmt.clone();
+        }
+        body
+    };
+
+    let url = format!("{}/api/chat", api_base());
+    let resp = client
+        .post(&url)
+        .json(&build_for(prof))
+        .send()
+        .map_err(|e| format!("Could not reach Ollama at {}: {e}", api_base()))?;
+
+    if resp.status().is_success() {
+        return Ok((resp, prof.clone(), None));
+    }
+
+    let status = resp.status();
+    let txt = resp.text().unwrap_or_default();
+    if !is_oom_error(status, &txt) {
+        return Err(format!("HTTP {status}: {txt}"));
+    }
+
+    // Fallback 1: unload any resident models, enable low_vram, cap batch=128 & ctx<=2048
+    unload_other_models_sync(client, None, tx, egui_ctx);
+    if let Some(t) = tx {
+        let _ = t.send(WorkerEvent::Loading(format!("{model} (low_vram retry)")));
+    }
+    if let Some(c) = egui_ctx {
+        c.request_repaint();
+    }
+
+    let mut p1 = prof.clone();
+    p1.low_vram = true;
+    p1.num_batch = p1.num_batch.min(128);
+    p1.num_ctx = p1.num_ctx.min(2048);
+    if p1.use_gpu && p1.num_gpu_layers < 0 {
+        p1.num_gpu_layers = 16;
+    }
+
+    let resp1 = client
+        .post(&url)
+        .json(&build_for(&p1))
+        .send()
+        .map_err(|e| format!("Could not reach Ollama at {}: {e}", api_base()))?;
+    if resp1.status().is_success() {
+        return Ok((resp1, p1, Some("OOM fallback: low_vram + batch=128")));
+    }
+
+    let status1 = resp1.status();
+    let txt1 = resp1.text().unwrap_or_default();
+    if !is_oom_error(status1, &txt1) || !prof.use_gpu {
+        return Err(format!("HTTP {status1}: {txt1}"));
+    }
+
+    // Fallback 2: CPU-only avoids CUDA_Host pinned allocation completely
+    if let Some(t) = tx {
+        let _ = t.send(WorkerEvent::Loading(format!("{model} (CPU fallback)")));
+    }
+    if let Some(c) = egui_ctx {
+        c.request_repaint();
+    }
+
+    let mut p2 = p1;
+    p2.use_gpu = false;
+    p2.num_gpu_layers = 0;
+
+    let resp2 = client
+        .post(&url)
+        .json(&build_for(&p2))
+        .send()
+        .map_err(|e| format!("Could not reach Ollama at {}: {e}", api_base()))?;
+    if resp2.status().is_success() {
+        return Ok((resp2, p2, Some("OOM fallback: CPU mode")));
+    }
+    let status2 = resp2.status();
+    let txt2 = resp2.text().unwrap_or_default();
+    Err(format!("HTTP {status2}: {txt2}"))
+}
+
 pub fn send_chat_async(
     active_model: String,
     prof: ModelProfile,
     system_prompt: String,
     history: Vec<ChatMsg>,
-    prev_model: Option<String>,
+    auto_unload: bool,
     tx: Sender<WorkerEvent>,
     cancel: Arc<AtomicBool>,
     egui_ctx: egui::Context,
@@ -277,10 +456,8 @@ pub fn send_chat_async(
     thread::spawn(move || {
         let client = build_http_client(None);
 
-        if let Some(old) = prev_model {
-            let _ = tx.send(WorkerEvent::Unloading(old.clone()));
-            egui_ctx.request_repaint();
-            unload_model_sync(&client, &old);
+        if auto_unload {
+            unload_other_models_sync(&client, Some(&active_model), Some(&tx), Some(&egui_ctx));
         }
 
         let _ = tx.send(WorkerEvent::Loading(active_model.clone()));
@@ -293,17 +470,20 @@ pub fn send_chat_async(
             format!("{}\n\nToday's date (UTC): {today}.", system_prompt.trim())
         };
         let api_msgs = build_api_messages(&sys_with_date, &history);
-        let body = build_chat_body(&active_model, &api_msgs, &prof, None);
 
-        match client.post(format!("{}/api/chat", api_base())).json(&body).send() {
-            Ok(resp) => {
-                if !resp.status().is_success() {
-                    let status = resp.status();
-                    let txt = resp.text().unwrap_or_default();
-                    let _ = tx.send(WorkerEvent::Error(format!("HTTP {}: {}", status, txt)));
-                    egui_ctx.request_repaint();
-                    return;
-                }
+        match post_chat_with_oom_fallback(
+            &client,
+            &active_model,
+            &api_msgs,
+            None,
+            None,
+            &prof,
+            None,
+            true,
+            Some(&tx),
+            Some(&egui_ctx),
+        ) {
+            Ok((resp, eff_prof, fallback_note)) => {
                 let reader = BufReader::new(resp);
                 let mut got_first = false;
                 for line in reader.lines().flatten() {
@@ -314,7 +494,7 @@ pub fn send_chat_async(
                             tokens: 0,
                             prompt_tokens: 0,
                             cached_tokens: 0,
-                            ctx_limit: prof.num_ctx,
+                            ctx_limit: eff_prof.num_ctx,
                             load_secs: None,
                         });
                         egui_ctx.request_repaint();
@@ -352,13 +532,16 @@ pub fn send_chat_async(
                             } else {
                                 None
                             };
+                            if let Some(note) = fallback_note {
+                                let _ = tx.send(WorkerEvent::ToolActivity(note.to_string()));
+                            }
                             let _ = tx.send(WorkerEvent::Done {
                                 model: active_model,
                                 tok_s: count as f64 / dur.max(0.001),
                                 tokens: count,
                                 prompt_tokens: prompt_count,
                                 cached_tokens: cached_count,
-                                ctx_limit: prof.num_ctx,
+                                ctx_limit: eff_prof.num_ctx,
                                 load_secs,
                             });
                             egui_ctx.request_repaint();
@@ -368,11 +551,7 @@ pub fn send_chat_async(
                 }
             }
             Err(e) => {
-                let _ = tx.send(WorkerEvent::Error(format!(
-                    "Could not reach Ollama at {}: {}",
-                    api_base(),
-                    e
-                )));
+                let _ = tx.send(WorkerEvent::Error(e));
                 egui_ctx.request_repaint();
             }
         }
@@ -388,7 +567,7 @@ pub fn run_arena_comparison_async(
     prompt: String,
     images: Vec<String>,
     seed: Option<i64>,
-    prev_loaded: Option<String>,
+    _prev_loaded: Option<String>,
     tx: Sender<WorkerEvent>,
     cancel: Arc<AtomicBool>,
     egui_ctx: egui::Context,
@@ -396,16 +575,7 @@ pub fn run_arena_comparison_async(
     thread::spawn(move || {
         let client = build_http_client(None);
 
-        if let Some(old) = prev_loaded {
-            if old != model_a {
-                let _ = tx.send(WorkerEvent::ArenaPhase {
-                    slot: 0,
-                    text: format!("Unloading {}…", old),
-                });
-                egui_ctx.request_repaint();
-                unload_model_sync(&client, &old);
-            }
-        }
+        unload_other_models_sync(&client, Some(&model_a), None, Some(&egui_ctx));
 
         let user_msg = ChatMsg {
             role: "user".into(),
@@ -433,83 +603,86 @@ pub fn run_arena_comparison_async(
             });
             egui_ctx.request_repaint();
 
-            let body = build_chat_body(model, msgs, prof, seed);
-            match client.post(format!("{}/api/chat", api_base())).json(&body).send() {
-                Ok(resp) => {
-                    if !resp.status().is_success() {
-                        let status = resp.status();
-                        let txt = resp.text().unwrap_or_default();
-                        let _ = tx.send(WorkerEvent::ArenaError {
-                            slot: slot_idx,
-                            err: format!("HTTP {}: {}", status, txt),
-                        });
-                        egui_ctx.request_repaint();
-                    } else {
-                        let reader = BufReader::new(resp);
-                        let mut generating = false;
-                        for line in reader.lines().flatten() {
-                            if cancel.load(Ordering::Relaxed) {
-                                let _ = tx.send(WorkerEvent::ArenaSlotDone {
-                                    slot: slot_idx,
-                                    meta: "Cancelled".into(),
-                                });
-                                break;
-                            }
-                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
-                                if let Some(think) = val["message"]["thinking"].as_str() {
-                                    if !think.is_empty() {
-                                        if !generating {
-                                            generating = true;
-                                            let _ = tx.send(WorkerEvent::ArenaPhase {
-                                                slot: slot_idx,
-                                                text: "Generating…".into(),
-                                            });
-                                        }
-                                        let _ = tx.send(WorkerEvent::ArenaThinking {
+            match post_chat_with_oom_fallback(
+                &client,
+                model,
+                msgs,
+                None,
+                None,
+                prof,
+                seed,
+                true,
+                None,
+                Some(&egui_ctx),
+            ) {
+                Ok((resp, eff_prof, fallback_note)) => {
+                    let reader = BufReader::new(resp);
+                    let mut generating = false;
+                    for line in reader.lines().flatten() {
+                        if cancel.load(Ordering::Relaxed) {
+                            let _ = tx.send(WorkerEvent::ArenaSlotDone {
+                                slot: slot_idx,
+                                meta: "Cancelled".into(),
+                            });
+                            break;
+                        }
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
+                            if let Some(think) = val["message"]["thinking"].as_str() {
+                                if !think.is_empty() {
+                                    if !generating {
+                                        generating = true;
+                                        let _ = tx.send(WorkerEvent::ArenaPhase {
                                             slot: slot_idx,
-                                            text: think.to_string(),
+                                            text: "Generating…".into(),
                                         });
-                                        egui_ctx.request_repaint();
                                     }
-                                }
-                                if let Some(tok) = val["message"]["content"].as_str() {
-                                    if !tok.is_empty() {
-                                        if !generating {
-                                            generating = true;
-                                            let _ = tx.send(WorkerEvent::ArenaPhase {
-                                                slot: slot_idx,
-                                                text: "Generating…".into(),
-                                            });
-                                        }
-                                        let _ = tx.send(WorkerEvent::ArenaToken {
-                                            slot: slot_idx,
-                                            text: tok.to_string(),
-                                        });
-                                        egui_ctx.request_repaint();
-                                    }
-                                }
-                                if val["done"].as_bool() == Some(true) {
-                                    let count = val["eval_count"].as_u64().unwrap_or(0);
-                                    let dur = val["eval_duration"].as_u64().unwrap_or(1) as f64 / 1e9;
-                                    let tok_s = count as f64 / dur.max(0.001);
-                                    let load_ns = val["load_duration"].as_u64().unwrap_or(0);
-                                    let load_str = if load_ns > 500_000_000 {
-                                        format!(" · loaded in {:.1}s", load_ns as f32 / 1e9)
-                                    } else {
-                                        String::new()
-                                    };
-                                    let dev = if prof.use_gpu { "GPU" } else { "CPU" };
-                                    let meta = format!(
-                                        "{:.1} tok/s · {} tokens · {}{}",
-                                        tok_s, count, dev, load_str
-                                    );
-                                    let _ = tx.send(WorkerEvent::ArenaSlotDone {
+                                    let _ = tx.send(WorkerEvent::ArenaThinking {
                                         slot: slot_idx,
-                                        meta,
+                                        text: think.to_string(),
                                     });
                                     egui_ctx.request_repaint();
-                                    break;
                                 }
+                            }
+                            if let Some(tok) = val["message"]["content"].as_str() {
+                                if !tok.is_empty() {
+                                    if !generating {
+                                        generating = true;
+                                        let _ = tx.send(WorkerEvent::ArenaPhase {
+                                            slot: slot_idx,
+                                            text: "Generating…".into(),
+                                        });
+                                    }
+                                    let _ = tx.send(WorkerEvent::ArenaToken {
+                                        slot: slot_idx,
+                                        text: tok.to_string(),
+                                    });
+                                    egui_ctx.request_repaint();
+                                }
+                            }
+                            if val["done"].as_bool() == Some(true) {
+                                let count = val["eval_count"].as_u64().unwrap_or(0);
+                                let dur = val["eval_duration"].as_u64().unwrap_or(1) as f64 / 1e9;
+                                let tok_s = count as f64 / dur.max(0.001);
+                                let load_ns = val["load_duration"].as_u64().unwrap_or(0);
+                                let load_str = if load_ns > 500_000_000 {
+                                    format!(" · loaded in {:.1}s", load_ns as f32 / 1e9)
+                                } else {
+                                    String::new()
+                                };
+                                let dev = if eff_prof.use_gpu { "GPU" } else { "CPU" };
+                                let fb = fallback_note
+                                    .map(|n| format!(" · {n}"))
+                                    .unwrap_or_default();
+                                let meta = format!(
+                                    "{:.1} tok/s · {} tokens · {}{}{}",
+                                    tok_s, count, dev, load_str, fb
+                                );
+                                let _ = tx.send(WorkerEvent::ArenaSlotDone {
+                                    slot: slot_idx,
+                                    meta,
+                                });
+                                egui_ctx.request_repaint();
+                                break;
                             }
                         }
                     }
@@ -517,7 +690,7 @@ pub fn run_arena_comparison_async(
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::ArenaError {
                         slot: slot_idx,
-                        err: e.to_string(),
+                        err: e,
                     });
                     egui_ctx.request_repaint();
                 }
@@ -695,4 +868,29 @@ pub fn show_model_async(model: String, tx: Sender<WorkerEvent>, egui_ctx: egui::
         }
         egui_ctx.request_repaint();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oom_detector_catches_cuda_host_allocation_failure() {
+        let err = r#"{"error":"llama-server reported out-of-memory during startup: ggml_backend_buft_alloc_buffer_n_default: failed to allocate CUDA_Host buffer of size 323205120"}"#;
+        assert!(is_oom_error(reqwest::StatusCode::INTERNAL_SERVER_ERROR, err));
+        assert!(!is_oom_error(reqwest::StatusCode::BAD_REQUEST, err));
+    }
+
+    #[test]
+    fn options_respect_low_vram_batch_and_gpu_layers() {
+        let mut p = ModelProfile::default_for("llama3.2:3b");
+        assert_eq!(p.num_ctx, 2048);
+        assert_eq!(p.num_batch, 256);
+        p.low_vram = true;
+        p.num_gpu_layers = 12;
+        let opts = build_options_json(&p);
+        assert_eq!(opts["num_gpu"].as_i64(), Some(12));
+        assert_eq!(opts["num_batch"].as_u64(), Some(256));
+        assert_eq!(opts["low_vram"].as_bool(), Some(true));
+    }
 }

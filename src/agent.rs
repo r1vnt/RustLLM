@@ -1271,7 +1271,7 @@ pub fn send_agent_chat_async(
     prof: ModelProfile,
     base_system_prompt: String,
     history: Vec<ChatMsg>,
-    prev_model: Option<String>,
+    auto_unload: bool,
     workspace: PathBuf,
     loadout: ToolLoadout,
     allow_web: bool,
@@ -1285,10 +1285,13 @@ pub fn send_agent_chat_async(
     thread::spawn(move || {
         let client = ollama::build_http_client(None);
 
-        if let Some(old) = prev_model {
-            let _ = tx.send(WorkerEvent::Unloading(old.clone()));
-            egui_ctx.request_repaint();
-            ollama::unload_model_sync(&client, &old);
+        if auto_unload {
+            ollama::unload_other_models_sync(
+                &client,
+                Some(&active_model),
+                Some(&tx),
+                Some(&egui_ctx),
+            );
         }
 
         let _ = tx.send(WorkerEvent::Loading(active_model.clone()));
@@ -1316,16 +1319,6 @@ pub fn send_agent_chat_async(
 
         let messages = ollama::build_api_messages(&sys, &history);
         let tools = tool_schemas_for(loadout, allow_web);
-        let options = serde_json::json!({
-            "num_gpu": if prof.use_gpu { 99 } else { 0 },
-            "num_ctx": prof.num_ctx,
-            "num_thread": prof.num_thread,
-            "temperature": prof.temperature,
-            "top_p": prof.top_p,
-            "repeat_penalty": prof.repeat_penalty,
-            "presence_penalty": prof.presence_penalty,
-            "num_predict": prof.num_predict
-        });
 
         run_agent_loop(
             &client,
@@ -1335,7 +1328,6 @@ pub fn send_agent_chat_async(
             &workspace,
             messages,
             &tools,
-            &options,
             max_steps.clamp(1, 20),
             &ollama_api_key,
             &stats,
@@ -1355,7 +1347,6 @@ fn run_agent_loop(
     workspace: &Path,
     mut messages: Vec<serde_json::Value>,
     tools: &serde_json::Value,
-    options: &serde_json::Value,
     max_steps: usize,
     ollama_api_key: &str,
     stats: &Arc<Mutex<SystemStats>>,
@@ -1371,6 +1362,7 @@ fn run_agent_loop(
     let mut first_load_secs: Option<f32> = None;
     let mut last_call_sig: Option<String> = None;
     let mut undo_log: Vec<UndoEntry> = Vec::new();
+    let mut eff_prof = prof.clone();
     let mut telemetry = AgentTelemetry {
         step: 0,
         max_steps,
@@ -1385,20 +1377,6 @@ fn run_agent_loop(
         telemetry.step = step + 1;
         let _ = tx.send(WorkerEvent::AgentTelemetry(telemetry.clone()));
 
-        let mut body = serde_json::json!({
-            "model": model,
-            "messages": messages,
-            "tools": tools,
-            "options": options,
-            "stream": true,
-            "keep_alive": "5m"
-        });
-        match prof.think_mode {
-            crate::types::ThinkMode::On => body["think"] = serde_json::json!(true),
-            crate::types::ThinkMode::Off => body["think"] = serde_json::json!(false),
-            crate::types::ThinkMode::Default => {}
-        }
-
         append_ledger(
             chat_id,
             &serde_json::json!({
@@ -1410,24 +1388,29 @@ fn run_agent_loop(
             }),
         );
 
-        let base_url = ollama::api_base();
-        let resp = match client.post(format!("{base_url}/api/chat")).json(&body).send() {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                let status = r.status();
-                let txt = r.text().unwrap_or_default();
-                let _ = tx.send(WorkerEvent::Error(format!("HTTP {status}: {txt}")));
-                egui_ctx.request_repaint();
-                return;
-            }
+        let (resp, used_prof, fallback_note) = match ollama::post_chat_with_oom_fallback(
+            client,
+            model,
+            &messages,
+            Some(tools),
+            None,
+            &eff_prof,
+            None,
+            true,
+            Some(tx),
+            Some(egui_ctx),
+        ) {
+            Ok(ok) => ok,
             Err(e) => {
-                let _ = tx.send(WorkerEvent::Error(format!(
-                    "Could not reach Ollama at {base_url}: {e}"
-                )));
+                let _ = tx.send(WorkerEvent::Error(e));
                 egui_ctx.request_repaint();
                 return;
             }
         };
+        eff_prof = used_prof;
+        if let Some(note) = fallback_note {
+            let _ = tx.send(WorkerEvent::ToolActivity(note.to_string()));
+        }
 
         let mut thinking = String::new();
         let mut content = String::new();
@@ -1621,7 +1604,7 @@ fn run_agent_loop(
         tokens: total_eval_tokens,
         prompt_tokens: last_prompt_tokens,
         cached_tokens: last_cached_tokens,
-        ctx_limit: prof.num_ctx,
+        ctx_limit: eff_prof.num_ctx,
         load_secs: first_load_secs,
     });
     egui_ctx.request_repaint();

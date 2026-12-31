@@ -439,11 +439,6 @@ impl LlmHubApp {
         }
         let model = self.selected_model.clone();
         let prof = self.profile_for(&model);
-        let prev = if self.auto_unload && self.last_model.as_deref() != Some(&model) {
-            self.last_model.clone()
-        } else {
-            None
-        };
 
         self.load_phase = LoadPhase::Loading {
             model: model.clone(),
@@ -451,7 +446,7 @@ impl LlmHubApp {
             est_secs: self.estimate_load_secs(&model),
         };
         self.last_model = Some(model.clone());
-        ollama::preload_model_async(model, prof, prev, self.tx.clone(), ctx.clone());
+        ollama::preload_model_async(model, prof, self.auto_unload, self.tx.clone(), ctx.clone());
     }
 
     fn dispatch_generation(&mut self, chat_id: &str, ctx: &egui::Context, route_hint: &str) {
@@ -485,12 +480,6 @@ impl LlmHubApp {
         let prof = self.profile_for(&active_model);
         let sys_prompt = self.effective_system_prompt(&prof);
         let est = self.estimate_load_secs(&active_model);
-
-        let prev_model = if self.auto_unload && self.last_model.as_deref() != Some(&active_model) {
-            self.last_model.clone()
-        } else {
-            None
-        };
 
         let history_for_api = {
             let Some(chat) = self.chat_by_id_mut(chat_id) else {
@@ -527,7 +516,7 @@ impl LlmHubApp {
                 prof,
                 sys_prompt,
                 history_for_api,
-                prev_model,
+                self.auto_unload,
                 PathBuf::from(&self.workspace_root),
                 self.tool_loadout,
                 self.allow_web_tools,
@@ -544,7 +533,7 @@ impl LlmHubApp {
                 prof,
                 sys_prompt,
                 history_for_api,
-                prev_model,
+                self.auto_unload,
                 self.tx.clone(),
                 Arc::clone(&self.cancel_flag),
                 ctx.clone(),
@@ -867,11 +856,16 @@ impl LlmHubApp {
                 }
                 WorkerEvent::PreloadDone { model, load_secs } => {
                     self.load_phase = LoadPhase::Idle;
-                    if let Some(p) = self.config.profiles.get_mut(&model) {
-                        p.last_load_secs = Some(load_secs);
+                    if load_secs == 0.0 && model == "All models unloaded" {
+                        self.last_model = None;
+                        self.status_note = model;
+                    } else {
+                        if let Some(p) = self.config.profiles.get_mut(&model) {
+                            p.last_load_secs = Some(load_secs);
+                        }
+                        storage::save_config(&self.config);
+                        self.status_note = format!("{} ready (loaded in {:.1}s)", model, load_secs);
                     }
-                    storage::save_config(&self.config);
-                    self.status_note = format!("{} ready (loaded in {:.1}s)", model, load_secs);
                 }
                 WorkerEvent::ArenaPhase { slot, text } => {
                     let s = if slot == 0 {
@@ -1222,10 +1216,22 @@ impl LlmHubApp {
                         ui.selectable_value(&mut prof.use_gpu, true, "GPU (Offload)");
                         ui.selectable_value(&mut prof.use_gpu, false, "CPU Only");
                     });
+                    if prof.use_gpu {
+                        ui.add(
+                            egui::Slider::new(&mut prof.num_gpu_layers, -1..=99)
+                                .text("GPU Layers (-1=All)"),
+                        );
+                        ui.checkbox(&mut prof.low_vram, "Low VRAM Mode (saves RAM/CUDA_Host)");
+                    }
                     ui.add(
                         egui::Slider::new(&mut prof.num_ctx, 512..=max_ctx)
                             .step_by(512.0)
                             .text("Context"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut prof.num_batch, 64..=1024)
+                            .step_by(64.0)
+                            .text("Batch Size"),
                     );
                     ui.add(
                         egui::Slider::new(&mut prof.num_thread, 1..=cpu_max).text("CPU Threads"),
@@ -1388,6 +1394,9 @@ impl LlmHubApp {
                 } else {
                     for lm in &stats_snap.loaded_models {
                         ui.small(format!("Loaded: {}", lm));
+                    }
+                    if ui.small_button("Unload All Models").clicked() {
+                        ollama::unload_all_async(self.tx.clone(), ui.ctx().clone());
                     }
                 }
 
